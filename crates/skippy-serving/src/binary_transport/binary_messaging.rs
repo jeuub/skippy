@@ -22,14 +22,15 @@ use std::{
 
 use super::stage_execution::{
     binary_message_attrs, binary_message_session_id, consume_optional_client_ready_hello,
-    prepare_binary_stage_connection, take_ready_downstream, warm_downstream_preconnect_enabled,
+    prepare_binary_stage_connection, take_ready_downstream, warm_downstream_preconnect_policy,
 };
 use super::wire::write_stage_message_conditioned;
 use super::{
     WireCondition,
     direct_return::{PredictionReturnHub, PredictionReturnSinks},
     options::BinaryStageOptions,
-    preconnect::DownstreamPreconnector,
+    preconnect::{PreconnectDrive, WarmDownstreamSlot},
+    stage_drive::{ActiveDrive, DrainDrive},
 };
 use crate::{
     frontend::{self, EmbeddedOpenAiArgs, iteration_scheduler::IterationScheduler},
@@ -461,7 +462,6 @@ struct PreparedBinaryStage {
     listener: TcpListener,
     handler: Arc<BinaryConnectionHandler>,
     frontend_launch: public_frontend::PublicFrontendLaunch,
-    downstream_preconnector: Option<DownstreamPreconnector>,
 }
 
 struct StageShutdownGuard {
@@ -483,6 +483,7 @@ async fn run_binary_stage(
         Option<ActivationBoundaryDesc>,
         Option<crate::split_dflash::SplitDFlashAttached>,
         Option<String>,
+        crate::local_execution::LocalExecutionClock,
     ) + Send
     + 'static,
 ) -> Result<()> {
@@ -508,7 +509,6 @@ async fn run_binary_stage(
         listener,
         handler,
         frontend_launch,
-        mut downstream_preconnector,
     } = prepared?;
     let _stage_guard = StageShutdownGuard {
         handler: Arc::clone(&handler),
@@ -516,9 +516,6 @@ async fn run_binary_stage(
     if shutdown_fired {
         frontend_shutdown_cancel.cancel();
         handler.prediction_return_role.shutdown();
-        if let Some(preconnector) = downstream_preconnector.take() {
-            preconnector.shutdown().await;
-        }
         return Ok(());
     }
     let listener = tokio::net::TcpListener::from_std(listener)
@@ -538,9 +535,6 @@ async fn run_binary_stage(
     stage_shutdown_cancel.cancel();
     frontend_shutdown_cancel.cancel();
     handler.prediction_return_role.shutdown();
-    if let Some(preconnector) = downstream_preconnector.take() {
-        preconnector.shutdown().await;
-    }
     stage_result?;
     if let Some(frontend_result) = frontend_exit {
         frontend_result?;
@@ -611,7 +605,7 @@ fn prepare_binary_stage(
         telemetry_level,
     );
     telemetry.emit("stage.binary_server_start", lifecycle_attrs(&config));
-    let warm_downstream = Arc::new(Mutex::new(None));
+    let warm_downstream = Arc::new(WarmDownstreamSlot::new());
     let overrides = RuntimeLaunchOverrides {
         mtp_source,
         n_threads: tuning.n_threads,
@@ -707,19 +701,6 @@ fn prepare_binary_stage(
         l3_manager: l3_manager.clone(),
         tuning,
     };
-    let downstream_preconnector = match warm_downstream_preconnect_enabled()
-        .then(|| {
-            DownstreamPreconnector::spawn(config.clone(), warm_downstream.clone(), shutdown.clone())
-        })
-        .transpose()
-        .context("spawn downstream preconnector")
-    {
-        Ok(preconnector) => preconnector,
-        Err(error) => {
-            prediction_return_role.shutdown();
-            return Err(error);
-        }
-    };
     tracing::info!(
         "skippy-serving listening: binary={} stage_id={} layer_range={}..{} input_activation_width={} output_activation_width={}",
         bind_addr,
@@ -756,7 +737,6 @@ fn prepare_binary_stage(
         listener,
         handler,
         frontend_launch,
-        downstream_preconnector,
     })
 }
 
@@ -920,7 +900,7 @@ struct BinaryConnectionHandler {
     iteration_scheduler: IterationScheduler,
     kv: Option<Arc<KvStageIntegration>>,
     telemetry: Telemetry,
-    warm_downstream: Arc<Mutex<Option<TcpStream>>>,
+    warm_downstream: Arc<WarmDownstreamSlot>,
     shutdown: ShutdownWatch,
     prediction_return_role: PredictionReturnRole,
     runtime: Arc<Mutex<crate::runtime_state::RuntimeState>>,
@@ -991,23 +971,29 @@ impl BinaryConnectionHandler {
         // connections of every in-flight request, plus headroom.
         let connection_limit = 2 * self.max_inflight.max(1) + 8;
         let mut connection_admission = ConnectionAdmission::new(connection_limit);
-        let mut shutdown_forwarded = false;
+        let mut drivers = PreconnectDrive::new(
+            warm_downstream_preconnect_policy(),
+            &self.config,
+            Arc::clone(&self.warm_downstream),
+        );
         loop {
             tokio::select! {
                 biased;
-                () = shutdown.as_mut(), if !shutdown_forwarded => {
+                () = shutdown.as_mut() => {
                     frontend_shutdown.cancel();
-                    if frontend_task.is_some() {
-                        // With an OpenAI frontend, a stop request closes HTTP
-                        // admission first. Keep worker connections and
-                        // prediction returns alive until Axum drains.
-                        shutdown_forwarded = true;
-                    } else {
+                    if frontend_task.is_none() {
+                        drivers.stop().await;
                         return Ok(());
                     }
+                    // With an OpenAI frontend, a stop request closes HTTP
+                    // admission first. Consume active-only drivers by move
+                    // while keeping worker connections and stage accepts alive
+                    // until Axum finishes draining in-flight requests.
+                    break;
                 }
                 result = wait_embedded_frontend(frontend_task), if frontend_task.is_some() => {
                     *frontend_exit = Some(result);
+                    drivers.stop().await;
                     return Ok(());
                 }
                 reaped = connection_workers.reap_next(), if !connection_workers.is_empty() => {
@@ -1015,17 +1001,59 @@ impl BinaryConnectionHandler {
                         self.record_reaped_worker(&mut connection_admission, panicked);
                     }
                 }
+                () = drivers.step_active() => {}
                 accepted = listener.accept() => {
-                    let (stream, _) = accepted.context("accept binary stage connection")?;
-                    self.admit_connection(
-                        stream,
-                        connection_limit,
-                        &mut connection_admission,
-                        connection_workers,
-                    )?;
+                    let result = accepted
+                        .context("accept binary stage connection")
+                        .and_then(|(stream, _)| {
+                            self.admit_connection(
+                                stream,
+                                connection_limit,
+                                &mut connection_admission,
+                                connection_workers,
+                            )
+                        });
+                    if let Err(error) = result {
+                        drivers.stop().await;
+                        return Err(error);
+                    }
                 }
             }
         }
+
+        let mut draining_drivers = drivers.into_draining();
+        let drain_result = loop {
+            tokio::select! {
+                biased;
+                result = wait_embedded_frontend(frontend_task), if frontend_task.is_some() => {
+                    *frontend_exit = Some(result);
+                    break Ok(());
+                }
+                reaped = connection_workers.reap_next(), if !connection_workers.is_empty() => {
+                    if let Some(panicked) = reaped {
+                        self.record_reaped_worker(&mut connection_admission, panicked);
+                    }
+                }
+                () = draining_drivers.step_draining() => {}
+                accepted = listener.accept() => {
+                    let result = accepted
+                        .context("accept binary stage connection")
+                        .and_then(|(stream, _)| {
+                            self.admit_connection(
+                                stream,
+                                connection_limit,
+                                &mut connection_admission,
+                                connection_workers,
+                            )
+                        });
+                    if let Err(error) = result {
+                        break Err(error);
+                    }
+                }
+            }
+        };
+        DrainDrive::stop(draining_drivers).await;
+        drain_result
     }
 
     fn admit_connection(
