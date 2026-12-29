@@ -1,12 +1,17 @@
 //! Multimodal stage-zero prefill, downstream decode, and lane settlement.
 
 use super::*;
+use crate::binary_transport::PredictionReturnReceiver;
+use crate::frontend::embedded_generation::{
+    ScopedPredictionReturn, register_scoped_prediction_return,
+};
 use skippy_protocol::binary::{StageReply, StageSamplingConfig, StageWireMessage};
 use skippy_runtime::MediaPrefillFrame;
 use std::net::TcpStream;
 
 struct SplitMediaDecode<'a> {
     request: &'a SplitMultimodalGeneration<'a>,
+    prediction_return: Option<&'a PredictionReturnReceiver>,
     session_key: &'a str,
     wire_sampling: &'a Option<StageSamplingConfig>,
     prompt_token_count: usize,
@@ -84,6 +89,23 @@ impl StageOpenAiBackend {
         let mut prompt_tokens = 0usize;
         let mut receipt = MultimodalReceipt::default();
         let result = (|| {
+            let (lane_scope, lane_stream) = lane.split_mut();
+            let scoped_prediction_return = request
+                .prediction_returns
+                .map(|hub| {
+                    register_scoped_prediction_return(
+                        hub,
+                        crate::binary_transport::PredictionReturnKey::new(
+                            crate::binary_transport::RequestId::new(request_id),
+                            crate::binary_transport::WireSessionId::new(session_id),
+                        ),
+                        lane_scope,
+                    )
+                })
+                .transpose()?;
+            let prediction_return = scoped_prediction_return
+                .as_ref()
+                .map(ScopedPredictionReturn::receiver);
             let prefill = self.prefill_split_media(&request, &session_key)?;
             prompt_tokens = prefill.token_count;
             let max_tokens = request
@@ -97,21 +119,18 @@ impl StageOpenAiBackend {
                 )
             });
 
-            let reply = self.forward_split_media_prefill(
-                &request,
-                &prefill,
-                &wire_sampling,
-                &mut lane.stream,
-            )?;
+            let reply =
+                self.forward_split_media_prefill(&request, &prefill, &wire_sampling, lane_stream)?;
             self.decode_split_media(
                 SplitMediaDecode {
                     request: &request,
+                    prediction_return,
                     session_key: &session_key,
                     wire_sampling: &wire_sampling,
                     prompt_token_count: prefill.token_count,
                     max_tokens,
                 },
-                &mut lane.stream,
+                lane_stream,
                 reply.predicted,
                 &mut collector,
                 &mut lifecycle,
@@ -140,11 +159,10 @@ impl StageOpenAiBackend {
         );
 
         let stop_result = self.stop_split_media_session(&request, &session_key, &mut lane.stream);
-        let lane_id = lane.id;
         let stop_result = stop_result.map_err(openai_io_error);
         match (&result, &stop_result) {
             (Ok(_), Ok(_)) => request.lane_pool.return_lane(lane),
-            _ => request.lane_pool.replace_lane(lane_id),
+            _ => request.lane_pool.replace_lane(lane),
         }
         if result.is_ok() {
             receipt_result?;
@@ -540,7 +558,7 @@ impl StageOpenAiBackend {
         let wait_timer = PhaseTimer::start();
         let reply = crate::frontend::embedded_execution::receive_embedded_stage_reply(
             &mut *stream,
-            request.prediction_return.as_ref(),
+            execution.prediction_return,
             WireReplyKind::PredictedToken,
             request.cancellation,
         )?;
